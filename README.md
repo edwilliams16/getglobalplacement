@@ -43,7 +43,7 @@ inside a Part.
 
 ```python
 import sys
-sys.path.append("/path/to/getglobalplacement")  # not needed if get_instances.py is in your Macro folder or elsewhere on FreeCAD's Python path
+sys.path.append("/path/to/folder/containing/get_instances.py")  # not needed if get_instances.py is in your Macro folder or elsewhere on FreeCAD's Python path
 from get_instances import get_instances, get_instance_placement
 
 box = App.ActiveDocument.Box
