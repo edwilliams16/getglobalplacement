@@ -17,7 +17,7 @@ def get_instances(obj):
 
     An instance is obj itself, or any link / array element / Draft clone that
     resolves to obj, wherever it appears in the document of obj. The inputs of a
-    Part feature (see _INPUT_PROPERTIES) are reported inside it:
+    feature (see _INPUT_PROPERTIES and _PROXY_INPUT_PROPERTIES) are reported inside it:
     ('Cut', 'Box.') rather than ('Box', '').
     """
     found = []
@@ -63,6 +63,14 @@ def get_instance_placement(root, path, in_result=False):
     root.getSubObject(path, retType=3) mixes the two: it applies the placement
     of a feature that is the root, but not of one inside a Part.
 
+    Curves' Discretize and Helical sweep build a misplaced or distorted shape
+    inside a Part that has been moved, because they mix global and local
+    positions. in_result=True gives the place the shape should have there.
+
+    Features that fit or wrap an input onto something else (Curves' Profile
+    support plane, Map on face and Sketch on surface) leave no such place, so
+    for their inputs only in_result=False is meaningful.
+
     A link to a feature shows only the finished feature, never its inputs, so
     below such a link in_result=True is always used.
     A trailing face, edge or vertex is ignored.
@@ -73,7 +81,7 @@ def get_instance_placement(root, path, in_result=False):
         parent = start.getSubObject(sub, retType=1)
         child = start.getSubObject(sub + name + ".", retType=1)
         if parent is None or child is None:
-            raise ValueError("%s has no subobject '%s'" % (root.Name, path))
+            raise ValueError("%s has no subobject '%s'" % (_name(root), path))
         target = parent.getLinkedObject(True) or parent
         if child not in _feature_inputs(target):
             sub += name + "."
@@ -93,6 +101,8 @@ def get_instance_placement(root, path, in_result=False):
                 break
             parent = linked
             result = result * parent.Placement
+        if in_result and _takes_over_placement(target):
+            result = result * child.Placement.inverse()
         start, sub = child, ""
     return result * start.getSubObject(sub, retType=3)
 
@@ -126,18 +136,94 @@ _INPUT_PROPERTIES = {
 }
 
 
+# The same for features made by Python workbenches, by "module.class" of their
+# Proxy. These are the objects the workbench shows under the feature in the tree.
+_PROXY_INPUT_PROPERTIES = {
+    # Curves
+    "JoinCurves.join": ("Base",),
+    "segmentSurfaceFP.SegmentSurface": ("Source",),
+    "curveOnSurfaceFP.cosFP": ("InputEdge",),
+    "TrimFace.trimFace": ("Face", "Tool", "DirVector"),
+    "mixed_curve.MixedCurveFP": ("Shape1", "Shape2"),
+    "Discretize.Discretization": ("Edge",),
+    "gordonFP.gordonFP": ("Sources",),
+    "ProfileSupportFP.ProfileSupportFP": ("ProfileShape",),
+    "pipeshellFP.pipeShell": ("Profiles", "Spine"),
+    "Truncate_Extend_FP.TruncateExtendFP": ("Source", "Cutter"),
+    "HelicalSweepFP.HelicalSweepFP": ("Profile",),
+    "splitCurves_2.split": ("Source",),
+    "curveExtendFP.extend": ("Edge",),
+    "approximate.Approximate": ("PointObject",),
+    "multiLoftFP.MultiLoftFP": ("Sources",),
+    "MapOnFaceFP.MapOnFaceFP": ("Sources", "TargetFlatMap"),
+    "blendSolidFP.BlendSolidProxy": ("Sources",),
+    "RectangularFaceFP.RectangularFaceFP": ("Face",),
+    "joinSurfacesFP.JoinSurfaceFP": ("Faces",),
+    "Sketch_On_Surface.sketchOnSurface": ("Sketch",),
+    # lattice2, as if its "weak parenting" preference were off
+    "lattice2Resample.LatticeResample": ("Base",),
+    "lattice2Invert.LatticeInvert": ("Base",),
+    "lattice2ArrayFilter.LatticeArrayFilter": ("Base", "Stencil"),
+    "lattice2JoinArrays.JoinArrays": ("Links",),
+    "lattice2ProjectArray.LatticeProjectArray": ("Base",),
+    "lattice2ScLERP.LatticeScLERP": ("Placement1Ref", "Placement2Ref"),
+    "lattice2PopulateCopies.LatticePopulateCopies":
+        ("Object", "PlacementsTo", "PlacementsFrom"),
+    "lattice2PopulateChildren.LatticePopulateChildren":
+        ("Object", "PlacementsTo", "PlacementsFrom"),
+    "lattice2Downgrade._latticeDowngrade": ("Base",),
+    "FuseCompound2._FuseCompound": ("Base",),
+    "CompoundFilter2._CompoundFilter": ("Base", "Stencil"),
+    "lattice2MultiCut.MultiCut": ("Base", "Tool"),
+    "lattice2MultiFuse.MultiFuse": ("Base", "Tool"),
+    "lattice2Slice.LatticeSlice": ("Base", "Tool"),
+    "lattice2Mirror.LatticeMirror": ("Object", "Pivot"),
+    "lattice2ParaSeries.LatticeParaSeries": ("Object",),
+    "lattice2TopoSeries.LatticeTopoSeries": ("ObjectToTake",),
+}
+
+
+def _proxy_key(obj):
+    """Return the "module.class" of the Proxy of a Python feature, or None."""
+    proxy = getattr(obj, "Proxy", None)
+    if proxy is None:
+        return None
+    return "%s.%s" % (type(proxy).__module__.rpartition(".")[2], type(proxy).__name__)
+
+
 def _feature_inputs(obj):
-    """Return the objects a Part feature is made from, [] for other objects."""
+    """Return the objects a feature is made from, [] for other objects."""
+    properties = []
+    for type_id, names in _INPUT_PROPERTIES.items():
+        if obj.isDerivedFrom(type_id):
+            properties += names
+    key = _proxy_key(obj)
+    if key in _PROXY_INPUT_PROPERTIES and _claims_inputs(obj, key):
+        properties += _PROXY_INPUT_PROPERTIES[key]
+
     inputs = []
-    for type_id, properties in _INPUT_PROPERTIES.items():
-        if not obj.isDerivedFrom(type_id):
-            continue
-        for name in properties:
-            value = getattr(obj, name)
-            if isinstance(value, tuple):
-                value = value[0]  # (object, [edges or faces]), as in Sweep.Spine
-            inputs += value if isinstance(value, list) else [value]
-    return [o for o in inputs if o is not None]
+    for name in properties:
+        value = getattr(obj, name, None)
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, tuple):
+                item = item[0]  # (object, [edges or faces]), as in Sweep.Spine
+            if item is not None and item not in inputs:
+                inputs.append(item)
+    return inputs
+
+
+def _claims_inputs(obj, key):
+    """False for the few Curves features set up to leave their inputs alone."""
+    if key == "JoinCurves.join":
+        return getattr(obj, "ClaimChildren", True)
+    if key in ("RectangularFaceFP.RectangularFaceFP", "joinSurfacesFP.JoinSurfaceFP"):
+        return getattr(obj.ViewObject, "ClaimChildren", True)
+    if key == "blendSolidFP.BlendSolidProxy":
+        return obj.ShapeType == "Fused"  # otherwise only the blend is made
+    if key == "segmentSurfaceFP.SegmentSurface":
+        # One face picked from a larger object does not use up that object.
+        return bool(obj.Source) and len(obj.Source[0].Shape.Faces) == 1
+    return True
 
 
 def _is_input(obj, others):
@@ -163,6 +249,27 @@ def _resolves_to(current, obj):
     return False
 
 
+def _takes_over_placement(obj):
+    """True if the input's placement is already part of the feature's own.
+
+    Only Curves' Split curve does this, unless it cuts up a whole wire.
+    """
+    if _proxy_key(obj) != "splitCurves_2.split":
+        return False
+    whole_wire = not any(obj.Source[1])
+    cuts = (getattr(obj, "Values", None) or getattr(obj, "CuttingObjects", None)
+            or getattr(obj, "Number", 0) > 1 or getattr(obj, "Distance", 0))
+    return not (whole_wire and cuts) or getattr(obj, "KeepSolid", False)
+
+
+def _name(obj):
+    """Return the internal name of obj.
+
+    Not obj.Name: some Curves features add a property called Name that hides it.
+    """
+    return obj.FullName.rpartition("#")[2]
+
+
 def _children(parent):
     """Return (subname, object) for each direct child of parent."""
     names = list(parent.getSubObjects())
@@ -171,12 +278,12 @@ def _children(parent):
     # and origins with their axes, planes and point.
     target = parent.getLinkedObject(True) or parent
     if target.hasExtension("App::GroupExtension"):
-        names += [f.Name + "." for f in target.Group]
-    names += [o.Name + "." for o in _feature_inputs(target)]
+        names += [_name(f) + "." for f in target.Group]
+    names += [_name(o) + "." for o in _feature_inputs(target)]
     origin = getattr(target, "Origin", None)
     if hasattr(origin, "OriginFeatures"):
-        names.append(origin.Name + ".")
-    names += [f.Name + "." for f in getattr(target, "OriginFeatures", [])]
+        names.append(_name(origin) + ".")
+    names += [_name(f) + "." for f in getattr(target, "OriginFeatures", [])]
     children = []
     for name in dict.fromkeys(names):
         if not name.endswith("."):
@@ -188,6 +295,6 @@ def _children(parent):
         # name ('Array_i0.') instead, as the selection does.
         # Collapsed arrays have no element objects, so there the index stays.
         if name[:-1].isdigit() and child.isDerivedFrom("App::LinkElement"):
-            name = child.Name + "."
+            name = _name(child) + "."
         children.append((name, child))
     return children
